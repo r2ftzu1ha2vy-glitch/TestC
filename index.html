@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cavern</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: Georgia, "Times New Roman", serif; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #menu { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 1.5rem; background: rgba(10,6,2,.55); color: #f3e3c3; text-align: center; }
+  #menu[hidden] { display: none; }
+  #menu h1 { margin: 0; font-size: clamp(3rem, 12vw, 8rem); letter-spacing: .25em; text-shadow: 0 4px 24px #000; }
+  #play { font: inherit; font-size: 1.6rem; letter-spacing: .2em; padding: .6rem 2.5rem; cursor: pointer; color: #f3e3c3;
+    background: rgba(60,30,10,.85); border: 2px solid #c8924a; border-radius: 4px; }
+  #play:hover:not(:disabled) { background: #7a4a1c; }
+  #play:disabled { opacity: .5; cursor: progress; }
+  #status { min-height: 1.4em; font-size: 1rem; opacity: .85; max-width: 40rem; padding: 0 1rem; }
+  #status.error { color: #ff9c8a; opacity: 1; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="menu">
+  <h1>CAVERN</h1>
+  <button id="play" disabled>PLAY</button>
+  <div id="status">Loading…</div>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+// ======================= CONFIG =======================
+// Files sit next to index.html, same as your Noobie project.
+const MODEL_URLS = { cowboy: 'Cavern_Cowboy.glb', map: 'Cavern_Map_Cutscene.glb' };
+
+// Node names: read from the node lists of your two GLBs.
+const MAP_NODES = {
+  ground: 'Cube',                                            // floor slab, top face at y = 0.9 in your file
+  cowboyPath: ['Cutscene_Pos1', 'Cutscene_Pos2'],            // cowboy walks these in order
+  cameras: ['Camera_Pos1', 'Camera_Pos2', 'Camera_Pos3'],    // camera shots in order
+  hiddenPrefixes: ['Cutscene_', 'Camera_'],                  // marker cubes get hidden in-game
+};
+const COWBOY_CLIPS = { walk: 'Walk', idle: 'Idle' };         // clip names from Cavern_Cowboy.glb
+
+// ASSUMPTION: markers are plain cubes, so the file cannot say where the lens points.
+// '+Z' chosen because Camera_Pos3's +Z points at Cutscene_Pos2. If shots look backwards, set '-Z'.
+const CAMERA_MARKER_FORWARD = '+Z';
+
+const CAMERA_HOLD_SECONDS = 0.5;                             // from your message
+// Tunable, my picks, uncalibrated (your message gave no durations/speeds):
+const TIMINGS = {
+  cowboyStartDelaySeconds: 0,
+  cowboyWalkSpeed: 1.4,          // world units per second
+  cameraMove1To2Seconds: 5,
+  cameraMove2To3Seconds: 2.5,
+  idleCrossfadeSeconds: 0.2,
+};
+const VIEW = { fovDegrees: 60, near: 0.05, far: 1500, skyColor: 0x8fb8e0, cowboyFootLift: 0 };
+
+// ======================= PURE LOGIC (no three.js, no DOM) =======================
+// PURE:START
+const clamp01 = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t);
+const smoothstep01 = (t) => { const c = clamp01(t); return c * c * (3 - 2 * c); };
+const lerpVec3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+
+function slerpQuat(a, b, t) {
+  let [bx, by, bz, bw] = b;
+  let dot = a[0] * bx + a[1] * by + a[2] * bz + a[3] * bw;
+  if (dot < 0) { dot = -dot; bx = -bx; by = -by; bz = -bz; bw = -bw; }
+  let s0, s1;
+  if (dot > 0.9995) { s0 = 1 - t; s1 = t; }
+  else {
+    const theta = Math.acos(dot), sin = Math.sin(theta);
+    s0 = Math.sin((1 - t) * theta) / sin;
+    s1 = Math.sin(t * theta) / sin;
+  }
+  const x = a[0] * s0 + bx * s1, y = a[1] * s0 + by * s1, z = a[2] * s0 + bz * s1, w = a[3] * s0 + bw * s1;
+  const len = Math.hypot(x, y, z, w) || 1;
+  return [x / len, y / len, z / len, w / len];
+}
+
+function mulQuat(a, b) {
+  return [
+    a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+    a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+    a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+    a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+  ];
+}
+
+// three.js cameras look down local -Z. A marker whose lens direction is local +Z needs a 180-degree turn about Y.
+function cameraQuatFromMarker(markerQuat, markerForward) {
+  return markerForward === '-Z' ? markerQuat : mulQuat(markerQuat, [0, 1, 0, 0]);
+}
+
+function polylineLength(points) {
+  let total = 0;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1], b = points[i];
+    total += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+  }
+  return total;
+}
+
+// Yaw for a model whose front is +Z (Object3D.rotation.y convention): 0 = +Z, positive toward +X.
+const yawFromDirection = (dx, dz) => Math.atan2(dx, dz);
+
+function samplePolyline(points, distance) {
+  if (points.length < 2) throw new Error('samplePolyline needs at least 2 points');
+  let remaining = Math.max(0, distance);
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1], b = points[i];
+    const segLen = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    const yaw = yawFromDirection(b[0] - a[0], b[2] - a[2]);
+    if (remaining <= segLen || i === points.length - 1) {
+      const t = segLen > 0 ? Math.min(remaining / segLen, 1) : 1;
+      return { position: lerpVec3(a, b, t), yaw };
+    }
+    remaining -= segLen;
+  }
+  throw new Error('unreachable');
+}
+
+const MAX_STEP_SECONDS = 0.1;   // a backgrounded tab must not teleport the scene
+function mustBeFinite(name, v, min) {
+  if (!Number.isFinite(v) || v < min) throw new Error(`timings.${name} invalid: ${v}`);
+}
+function blendPose(a, b, t) {
+  const k = smoothstep01(t);
+  return { position: lerpVec3(a.position, b.position, k), quaternion: slerpQuat(a.quaternion, b.quaternion, k) };
+}
+
+// rig = { cowboyPath: [[x,y,z],...], cameras: [pose1, pose2, pose3] }, pose = { position, quaternion }
+class CutsceneDirector {
+  constructor(rig, timings) {
+    this.rig = rig; this.timings = timings;
+    if (rig.cowboyPath.length < 2) throw new Error('cowboyPath needs at least 2 points');
+    mustBeFinite('cowboyStartDelaySeconds', timings.cowboyStartDelaySeconds, 0);
+    mustBeFinite('cowboyWalkSpeed', timings.cowboyWalkSpeed, 1e-6);
+    mustBeFinite('cameraHoldSeconds', timings.cameraHoldSeconds, 0);
+    mustBeFinite('cameraMove1To2Seconds', timings.cameraMove1To2Seconds, 1e-6);
+    mustBeFinite('cameraMove2To3Seconds', timings.cameraMove2To3Seconds, 1e-6);
+    this.pathLength = polylineLength(rig.cowboyPath);
+    if (!(this.pathLength > 0)) throw new Error('cowboyPath has zero length');
+    this.elapsed = 0; this.stage = 'hold'; this.stageClock = 0;
+    this.tweenFrom = rig.cameras[0]; this.currentCamera = rig.cameras[0];
+  }
+
+  update(dtSeconds) {
+    const dt = Number.isFinite(dtSeconds) ? Math.min(Math.max(dtSeconds, 0), MAX_STEP_SECONDS) : 0;
+    const t = this.timings;
+    this.elapsed += dt; this.stageClock += dt;
+
+    const walked = Math.max(0, this.elapsed - t.cowboyStartDelaySeconds) * t.cowboyWalkSpeed;
+    const arrived = walked >= this.pathLength;
+    const cowboy = samplePolyline(this.rig.cowboyPath, Math.min(walked, this.pathLength));
+    const [cam1, cam2, cam3] = this.rig.cameras;
+
+    for (let guard = 0; guard < 8; guard++) {   // bounded: each pass advances the stage or breaks
+      if (this.stage === 'hold') {
+        this.currentCamera = cam1;
+        if (this.stageClock < t.cameraHoldSeconds) break;
+        this.stageClock -= t.cameraHoldSeconds;
+        this.tweenFrom = cam1; this.stage = 'to2';
+      } else if (this.stage === 'to2') {
+        this.currentCamera = blendPose(this.tweenFrom, cam2, this.stageClock / t.cameraMove1To2Seconds);
+        if (arrived) {   // cowboy reached Pos2 before the camera reached Camera_Pos2: leave from the live pose
+          this.tweenFrom = this.currentCamera; this.stageClock = 0; this.stage = 'to3';
+          break;
+        }
+        if (this.stageClock < t.cameraMove1To2Seconds) break;
+        this.stage = 'at2';
+      } else if (this.stage === 'at2') {
+        this.currentCamera = cam2;
+        if (!arrived) break;
+        this.tweenFrom = cam2; this.stageClock = 0; this.stage = 'to3';
+        break;
+      } else if (this.stage === 'to3') {
+        this.currentCamera = blendPose(this.tweenFrom, cam3, this.stageClock / t.cameraMove2To3Seconds);
+        if (this.stageClock < t.cameraMove2To3Seconds) break;
+        this.stage = 'done';
+      } else { this.currentCamera = cam3; break; }
+    }
+
+    return {
+      cowboyPosition: cowboy.position, cowboyYaw: cowboy.yaw,
+      cowboyMoving: !arrived && this.elapsed >= t.cowboyStartDelaySeconds,
+      camera: this.currentCamera, cameraStage: this.stage, finished: this.stage === 'done',
+    };
+  }
+}
+// PURE:END
+
+// ======================= SCENE GLUE =======================
+const canvas = document.getElementById('view');
+const menu = document.getElementById('menu');
+const playButton = document.getElementById('play');
+const statusLine = document.getElementById('status');
+let state = 'loading';   // loading | menu | cutscene | failed
+
+function showError(message) {
+  state = 'failed';
+  statusLine.textContent = message;
+  statusLine.classList.add('error');
+  playButton.disabled = true;
+  menu.hidden = false;
+  console.error('[cavern]', message);
+}
+
+function findNode(root, name) {
+  const found = root.getObjectByName(name);
+  if (!found) throw new Error(`Node "${name}" not found in the map GLB.`);
+  return found;
+}
+function worldPosition(o) {
+  const v = o.getWorldPosition(new THREE.Vector3());
+  if (![v.x, v.y, v.z].every(Number.isFinite)) throw new Error(`Node "${o.name}" has a non-finite position.`);
+  return [v.x, v.y, v.z];
+}
+function worldQuat(o) {
+  const q = o.getWorldQuaternion(new THREE.Quaternion());
+  return [q.x, q.y, q.z, q.w];
+}
+// Floor height straight below (x, z), tested only against the ground node.
+function floorHeightAt(ground, x, z, fromY) {
+  const ray = new THREE.Raycaster(new THREE.Vector3(x, fromY + 50, z), new THREE.Vector3(0, -1, 0));
+  const hit = ray.intersectObject(ground, true)[0];
+  if (!hit) throw new Error(`No floor under (${x.toFixed(2)}, ${z.toFixed(2)}): ground node "${ground.name}" was not hit.`);
+  return hit.point.y;
+}
+
+function buildRig(mapScene) {
+  mapScene.updateMatrixWorld(true);
+  const ground = findNode(mapScene, MAP_NODES.ground);
+
+  const cowboyPath = MAP_NODES.cowboyPath.map((name) => {
+    const [x, y, z] = worldPosition(findNode(mapScene, name));
+    return [x, floorHeightAt(ground, x, z, y) + VIEW.cowboyFootLift, z];
+  });
+  const cameras = MAP_NODES.cameras.map((name) => {
+    const node = findNode(mapScene, name);
+    return { position: worldPosition(node), quaternion: cameraQuatFromMarker(worldQuat(node), CAMERA_MARKER_FORWARD) };
+  });
+
+  // Heads-up only: markers are used exactly as placed.
+  const floorY = floorHeightAt(ground, cameras[0].position[0], cameras[0].position[2], cameras[0].position[1]);
+  cameras.forEach((c, i) => {
+    if (c.position[1] < floorY) {
+      console.warn(`[cavern] ${MAP_NODES.cameras[i]} is at y=${c.position[1].toFixed(3)}, below the floor top (y=${floorY.toFixed(3)}); the lens starts inside the ground slab.`);
+    }
+  });
+  return { cowboyPath, cameras };
+}
+
+function hideMarkers(root) {
+  root.traverse((o) => {
+    if (MAP_NODES.hiddenPrefixes.some((p) => o.name.startsWith(p))) o.visible = false;
+  });
+}
+
+// Wrap the cowboy so its pivot is feet-centre, whatever offset it was authored at.
+function makeCowboyPivot(gltf) {
+  const model = gltf.scene;
+  model.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(model);
+  if (box.isEmpty()) throw new Error('Cowboy model has an empty bounding box.');
+  const c = box.getCenter(new THREE.Vector3());
+  model.position.set(-c.x, -box.min.y, -c.z);
+  const pivot = new THREE.Group();
+  pivot.add(model);
+  return pivot;
+}
+
+function applyPose(camera, pose) {
+  camera.position.set(pose.position[0], pose.position[1], pose.position[2]);
+  camera.quaternion.set(pose.quaternion[0], pose.quaternion[1], pose.quaternion[2], pose.quaternion[3]);
+}
+
+async function main() {
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(VIEW.skyColor);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x806a50, 1.6));
+  const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+  sun.position.set(-40, 80, 30);
+  scene.add(sun);
+
+  const camera = new THREE.PerspectiveCamera(VIEW.fovDegrees, 1, VIEW.near, VIEW.far);
+  const resize = () => {
+    const w = Math.max(1, window.innerWidth), h = Math.max(1, window.innerHeight);
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  };
+  window.addEventListener('resize', resize);
+  resize();
+
+  const loader = new GLTFLoader();
+  let mapGltf, cowboyGltf;
+  try {
+    [mapGltf, cowboyGltf] = await Promise.all([loader.loadAsync(MODEL_URLS.map), loader.loadAsync(MODEL_URLS.cowboy)]);
+  } catch (e) {
+    throw new Error(`Could not load ${MODEL_URLS.map} / ${MODEL_URLS.cowboy}. Keep index.html and both .glb files in the same folder and open it through a server (GitHub Pages or python -m http.server), not file://. (${e && e.message ? e.message : e})`);
+  }
+
+  scene.add(mapGltf.scene);
+  const rig = buildRig(mapGltf.scene);
+  hideMarkers(mapGltf.scene);
+
+  const cowboyPivot = makeCowboyPivot(cowboyGltf);
+  cowboyPivot.visible = false;
+  scene.add(cowboyPivot);
+
+  const walkClip = THREE.AnimationClip.findByName(cowboyGltf.animations, COWBOY_CLIPS.walk);
+  const idleClip = THREE.AnimationClip.findByName(cowboyGltf.animations, COWBOY_CLIPS.idle);
+  if (!walkClip || !idleClip) throw new Error(`Cowboy GLB is missing clip "${COWBOY_CLIPS.walk}" or "${COWBOY_CLIPS.idle}".`);
+  const mixer = new THREE.AnimationMixer(cowboyGltf.scene);
+  const walk = mixer.clipAction(walkClip);
+  const idle = mixer.clipAction(idleClip);
+
+  let director = null, wasMoving = false, finishedLogged = false;
+
+  playButton.addEventListener('click', () => {
+    if (state !== 'menu') return;
+    director = new CutsceneDirector(rig, {
+      cowboyStartDelaySeconds: TIMINGS.cowboyStartDelaySeconds,
+      cowboyWalkSpeed: TIMINGS.cowboyWalkSpeed,
+      cameraHoldSeconds: CAMERA_HOLD_SECONDS,
+      cameraMove1To2Seconds: TIMINGS.cameraMove1To2Seconds,
+      cameraMove2To3Seconds: TIMINGS.cameraMove2To3Seconds,
+    });
+    idle.stop();
+    walk.reset().play();
+    wasMoving = true;
+    cowboyPivot.visible = true;
+    menu.hidden = true;
+    state = 'cutscene';
+  });
+
+  applyPose(camera, rig.cameras[0]);
+  state = 'menu';
+  statusLine.textContent = '';
+  playButton.disabled = false;
+
+  const clock = new THREE.Clock();
+  renderer.setAnimationLoop(() => {
+    const dt = clock.getDelta();
+    if (state === 'cutscene' && director) {
+      const f = director.update(dt);
+      cowboyPivot.position.set(f.cowboyPosition[0], f.cowboyPosition[1], f.cowboyPosition[2]);
+      cowboyPivot.rotation.y = f.cowboyYaw;   // cowboy front is +Z (the Face node sits at +Z)
+      if (wasMoving && !f.cowboyMoving) {
+        idle.reset().play();
+        walk.crossFadeTo(idle, TIMINGS.idleCrossfadeSeconds, false);
+        wasMoving = false;
+      }
+      applyPose(camera, f.camera);
+      if (f.finished && !finishedLogged) {
+        finishedLogged = true;
+        console.info('[cavern] cutscene finished; holding on Camera_Pos3');
+      }
+    }
+    mixer.update(dt);
+    renderer.render(scene, camera);
+  });
+}
+
+main().catch((e) => showError(`Failed to start: ${e && e.message ? e.message : String(e)}`));
+</script>
+</body>
+</html>
